@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SkyWay グループ通話（画面共有付き）</title>
+  <!-- SkyWayのライブラリ -->
+  <script src="https://cdn.jsdelivr.net/npm/@skyway-sdk/room/dist/skyway_room-latest.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@skyway-sdk/token/dist/skyway_token-latest.js"></script>
+  <style>
+    body { font-family: sans-serif; margin: 20px; }
+    video { width: 100%; max-width: 300px; border: 1px solid #ccc; margin: 5px; background-color: #000; border-radius: 8px;}
+    #remote-media-area { display: flex; flex-wrap: wrap; gap: 10px; }
+    .controls, .media-controls { margin-bottom: 20px; padding: 15px; background: #f4f4f9; border-radius: 8px;}
+    button { padding: 10px 15px; margin-right: 5px; cursor: pointer; border: 1px solid #ccc; border-radius: 4px; background: #fff;}
+    button:disabled { background: #e0e0e0; cursor: not-allowed; }
+  </style>
+</head>
+<body>
+
+  <h1>SkyWay グループ通話</h1>
+
+  <!-- ルーム入室・退出の操作パネル -->
+  <div class="controls">
+    <p>自分のID: <span id="my-id">未接続</span></p>
+    <label>ルーム名: <input type="text" id="room-name" placeholder="例: class1A"></label>
+    <button id="join">参加する</button>
+    <button id="leave" disabled>退出する</button>
+  </div>
+
+  <!-- カメラ・マイク・画面共有の操作パネル -->
+  <div class="media-controls">
+    <button id="toggle-audio" disabled>マイク：オン</button>
+    <button id="toggle-video" disabled>カメラ：オン</button>
+    <button id="share-screen" disabled>画面共有を開始</button>
+  </div>
+
+  <div>
+    <h3>自分の映像</h3>
+    <video id="local-video" muted playsinline></video>
+  </div>
+
+  <div>
+    <h3>みんなの映像 / 共有画面</h3>
+    <div id="remote-media-area"></div>
+  </div>
+
+  <script>
+    const { SkyWayContext, SkyWayRoom, SkyWayStreamFactory } = skyway_room;
+    const { SkyWayAuthToken, nowInSec, uuidV4 } = skyway_token;
+
+    // ★教えていただいたIDとキーを埋め込んでいます
+    const appId = "8a161740-f696-4af7-bdb1-553dcb806ae6";
+    const secret = "pmRm4BNCVMHq2hZrYvnwQFKsLvYZM5ntignj7SpEEMI=";
+
+    const localVideo = document.getElementById("local-video");
+    const remoteMediaArea = document.getElementById("remote-media-area");
+    const roomNameInput = document.getElementById("room-name");
+    const myId = document.getElementById("my-id");
+    
+    // ボタンの要素を取得
+    const joinButton = document.getElementById("join");
+    const leaveButton = document.getElementById("leave");
+    const toggleAudioButton = document.getElementById("toggle-audio");
+    const toggleVideoButton = document.getElementById("toggle-video");
+    const shareScreenButton = document.getElementById("share-screen");
+
+    let context;
+    let room;
+    let me;
+    let audioStream;
+    let videoStream;
+    let displayVideoPublication; // 画面共有用のデータ
+
+    (async () => {
+      // 1. マイクとカメラの映像を取得
+      const { audio, video } = await SkyWayStreamFactory.createMicrophoneAudioAndCameraStream();
+      audioStream = audio;
+      videoStream = video;
+
+      // 自分の映像を画面に表示（playsinlineがiPadでは重要です）
+      video.attach(localVideo);
+      await localVideo.play();
+
+      // 「参加する」ボタンが押された時
+      joinButton.onclick = async () => {
+        if (roomNameInput.value === "") {
+          alert("ルーム名を入力してください");
+          return;
+        }
+
+        // SkyWayに接続するための証明書（トークン）を作成
+        const token = new SkyWayAuthToken({
+          jti: uuidV4(),
+          iat: nowInSec(),
+          exp: nowInSec() + 60 * 60 * 24,
+          scope: {
+            app: {
+              id: appId,
+              turn: true,
+              actions: ['read'],
+              channels: [
+                {
+                  id: '*', name: '*', actions: ['write'],
+                  members: [
+                    {
+                      id: '*', name: '*', actions: ['write'],
+                      publication: { actions: ['write'] },
+                      subscription: { actions: ['write'] },
+                    },
+                  ],
+                  sfuBots: [
+                    { actions: ['write'], forwardings: [{ actions: ['write'] }] },
+                  ],
+                },
+              ],
+            },
+          },
+        }).encode(secret);
+
+        try {
+          context = await SkyWayContext.Create(token);
+          room = await SkyWayRoom.FindOrCreate(context, {
+            name: roomNameInput.value,
+            type: 'sfu',
+          });
+          me = await room.join();
+          myId.textContent = me.id;
+
+          // 自分のカメラとマイクのデータをルームに送信（パブリッシュ）
+          await me.publish(audioStream);
+          await me.publish(videoStream);
+
+          // 【受信】誰かが映像や音声を送信してきた時の処理
+          room.onStreamPublished.add(async (e) => {
+            if (e.publication.publisher.id === me.id) return; // 自分の送信分は無視
+            
+            const { stream } = await me.subscribe(e.publication.id);
+
+            // 送られてきたのが映像（カメラや画面共有）の場合
+            if (stream.contentType === 'video') {
+              const remoteVideo = document.createElement('video');
+              remoteVideo.id = `media-${e.publication.id}`;
+              remoteVideo.playsInline = true;
+              remoteVideo.autoplay = true;
+              stream.attach(remoteVideo);
+              remoteMediaArea.appendChild(remoteVideo);
+            } 
+            // 送られてきたのが音声の場合
+            else if (stream.contentType === 'audio') {
+              const remoteAudio = document.createElement('audio');
+              remoteAudio.id = `media-${e.publication.id}`;
+              remoteAudio.autoplay = true;
+              stream.attach(remoteAudio);
+              remoteMediaArea.appendChild(remoteAudio);
+            }
+          });
+
+          // 【切断】誰かが配信を停止した時（退出や画面共有終了）の処理
+          room.onStreamUnpublished.add((e) => {
+            const mediaElement = document.getElementById(`media-${e.publication.id}`);
+            if (mediaElement) mediaElement.remove();
+          });
+
+          // ボタンの状態を切り替え
+          joinButton.disabled = true;
+          leaveButton.disabled = false;
+          roomNameInput.disabled = true;
+          toggleAudioButton.disabled = false;
+          toggleVideoButton.disabled = false;
+          shareScreenButton.disabled = false;
+
+        } catch (error) {
+          console.error("接続エラー:", error);
+          alert("接続に失敗しました。");
+        }
+      };
+
+      // 「退出する」ボタンが押された時
+      leaveButton.onclick = async () => {
+        if (me) await me.leave();
+        if (room) await room.dispose();
+        
+        myId.textContent = "未接続";
+        remoteMediaArea.innerHTML = "";
+        
+        joinButton.disabled = false;
+        leaveButton.disabled = true;
+        roomNameInput.disabled = false;
+        toggleAudioButton.disabled = true;
+        toggleVideoButton.disabled = true;
+        shareScreenButton.disabled = true;
+      };
+
+      // 【追加機能】マイクのオン・オフ切り替え
+      toggleAudioButton.onclick = () => {
+        if (audioStream.track.enabled) {
+          audioStream.track.enabled = false;
+          toggleAudioButton.textContent = "マイク：オフ";
+          toggleAudioButton.style.backgroundColor = "#ffcccc"; // オフの時は赤っぽく
+        } else {
+          audioStream.track.enabled = true;
+          toggleAudioButton.textContent = "マイク：オン";
+          toggleAudioButton.style.backgroundColor = "";
+        }
+      };
+
+      // 【追加機能】カメラのオン・オフ切り替え
+      toggleVideoButton.onclick = () => {
+        if (videoStream.track.enabled) {
+          videoStream.track.enabled = false;
+          toggleVideoButton.textContent = "カメラ：オフ";
+          toggleVideoButton.style.backgroundColor = "#ffcccc";
+        } else {
+          videoStream.track.enabled = true;
+          toggleVideoButton.textContent = "カメラ：オン";
+          toggleVideoButton.style.backgroundColor = "";
+        }
+      };
+
+      // 【追加機能】画面共有
+      shareScreenButton.onclick = async () => {
+        try {
+          // すでに共有中の場合は停止する
+          if (displayVideoPublication) {
+            await me.unpublish(displayVideoPublication.id);
+            displayVideoPublication = null;
+            shareScreenButton.textContent = "画面共有を開始";
+            shareScreenButton.style.backgroundColor = "";
+            return;
+          }
+
+          // 画面共有のストリーム（データ）を取得
+          const displayMedia = await SkyWayStreamFactory.createDisplayVideoAndAudioStream();
+          
+          if(displayMedia.video) {
+              // 画面の映像をルームに送信
+              displayVideoPublication = await me.publish(displayMedia.video);
+              shareScreenButton.textContent = "画面共有を停止";
+              shareScreenButton.style.backgroundColor = "#ccffcc"; // 共有中は緑っぽく
+              
+              // ユーザーがブラウザの機能で直接画面共有を止めた時の対応
+              displayMedia.video.track.onended = async () => {
+                if (displayVideoPublication) {
+                  await me.unpublish(displayVideoPublication.id);
+                  displayVideoPublication = null;
+                  shareScreenButton.textContent = "画面共有を開始";
+                  shareScreenButton.style.backgroundColor = "";
+                }
+              };
+          }
+        } catch (error) {
+          console.error("画面共有エラー:", error);
+          alert("画面共有がキャンセルされたか、お使いの端末・ブラウザではサポートされていません。");
+        }
+      };
+
+    })();
+  </script>
+</body>
+</html>
